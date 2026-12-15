@@ -111,3 +111,13 @@ class RealCompanyTests(AuthenticatedAPITestCase):
         self.company.save()
         self.assertEqual(services.cleanup_expired(), 0)
         self.assertTrue(Company.objects.filter(id=self.company.id).exists())
+
+
+class DemoSeedingIsQuietTests(APITestCase):
+    def test_seeding_sends_no_live_updates(self):
+        """~220 sends to a remote Redis made the demo slow enough for visitors to give up (and trigger a deadlock)."""
+        from unittest.mock import patch
+
+        with patch('realtime.broadcast._send') as send, self.captureOnCommitCallbacks(execute=True):
+            services.start_demo()
+        send.assert_not_called()

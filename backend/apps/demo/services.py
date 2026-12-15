@@ -14,6 +14,7 @@ from django.utils import timezone
 
 from apps.tenants.models import Company, CompanySetting
 from apps.users.models import User
+from realtime.broadcast import muted
 
 from .seed import Seeder
 
@@ -42,7 +43,9 @@ def start_demo():
     if Company.objects.filter(is_demo=True).count() >= getattr(settings, 'DEMO_MAX_ACTIVE', 300):
         raise DemoUnavailable('The demo is very busy right now. Please try again in a few minutes.')
     suffix = secrets.token_hex(3)
-    with transaction.atomic():
+    # No live updates while seeding: nobody is watching a company that doesn't exist yet, and ~220 sends to
+    # a remote Redis made the demo slow enough for visitors to give up.
+    with muted(), transaction.atomic():
         company = Company.objects.create(
             name='Savannah Logistics (demo)', slug=f'demo-{suffix}', email=f'hello-{suffix}@{DEMO_EMAIL_DOMAIN}',
             phone='+254700000000', address='Enterprise Rd, Industrial Area, Nairobi', industry='Distribution', company_size='11-50',
