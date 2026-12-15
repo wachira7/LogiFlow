@@ -136,10 +136,18 @@ CHANNEL_REDIS_URL = (
     or (_celery_broker if _celery_broker.startswith(('redis://', 'rediss://')) else '')
     or (f"redis://{os.getenv('REDIS_HOST')}:{os.getenv('REDIS_PORT', '6379')}/2" if os.getenv('REDIS_HOST') else '')
 )
+# Never wait on Redis forever. daphne runs every sync request on one shared thread, so a single call
+# stuck on a dead or silently dropped Redis connection would hang the whole API, /health/ included.
+# Keepalives and a ping before reusing an idle connection catch dropped ones; timeouts turn the rest into errors.
+REDIS_CONNECT_TIMEOUT = float(os.getenv('REDIS_CONNECT_TIMEOUT', '5'))
+_redis_liveness = {'socket_connect_timeout': REDIS_CONNECT_TIMEOUT, 'socket_keepalive': True,
+                   'health_check_interval': int(os.getenv('REDIS_HEALTH_CHECK_INTERVAL', '30'))}
 CHANNEL_LAYERS = {
     'default': {'BACKEND': 'channels_redis.core.RedisChannelLayer', 'CONFIG': {
-        # capped per process so live updates can't exhaust a small Redis plan's connection limit
-        'hosts': [{'address': CHANNEL_REDIS_URL, 'max_connections': int(os.getenv('CHANNEL_MAX_CONNECTIONS', '6'))}],
+        # capped per process so live updates can't exhaust a small Redis plan's connection limit.
+        # The read timeout must stay above channels_redis's 5s blocking receive, or idle websockets would error.
+        'hosts': [{'address': CHANNEL_REDIS_URL, 'max_connections': int(os.getenv('CHANNEL_MAX_CONNECTIONS', '6')),
+                   'socket_timeout': float(os.getenv('CHANNEL_SOCKET_TIMEOUT', '15')), **_redis_liveness}],
         'capacity': 500, 'expiry': 30}}
     if CHANNEL_REDIS_URL else {'BACKEND': 'channels.layers.InMemoryChannelLayer'}
 }
@@ -165,6 +173,10 @@ else:
             'PASSWORD': os.getenv('DB_PASSWORD', ''),
             'HOST': os.getenv('DB_HOST', 'localhost'),
             'PORT': os.getenv('DB_PORT', '5432'),
+            # Fail fast if the database can't be reached, and notice a connection that died silently
+            # (~60s) instead of blocking the request, and with it every request behind it, forever.
+            'OPTIONS': {'connect_timeout': int(os.getenv('DB_CONNECT_TIMEOUT', '5')),
+                        'keepalives': 1, 'keepalives_idle': 30, 'keepalives_interval': 10, 'keepalives_count': 3},
         }
     }
 
@@ -326,7 +338,8 @@ if 'redis' in CACHE_BACKEND.lower():
     # One bounded, blocking pool per process, shared by all threads (utils/redis_pool.py): with a pool per
     # thread, a burst of 60 requests held 60 cache connections open, past the 30-connection limit of a
     # small Redis plan. When all are busy, a request waits briefly for one instead of opening another.
-    _cache_pool = {'max_connections': int(os.getenv('CACHE_MAX_CONNECTIONS', '6')), 'timeout': int(os.getenv('CACHE_POOL_TIMEOUT', '5'))}
+    _cache_pool = {'max_connections': int(os.getenv('CACHE_MAX_CONNECTIONS', '6')), 'timeout': int(os.getenv('CACHE_POOL_TIMEOUT', '5')),
+                   'socket_timeout': float(os.getenv('CACHE_SOCKET_TIMEOUT', '5')), **_redis_liveness}
     CACHES = {
         'default': {
             'BACKEND': CACHE_BACKEND,
@@ -554,7 +567,9 @@ CELERY_BROKER_URL = os.getenv('CELERY_BROKER_URL', 'redis://localhost:6379/0')
 CELERY_RESULT_BACKEND = 'django-db'  # Store results in Django database
 # Keep Celery's share of Redis connections small (the free Redis plan allows 30 in total)
 CELERY_BROKER_POOL_LIMIT = int(os.getenv('CELERY_BROKER_POOL_LIMIT', '2'))
-CELERY_BROKER_TRANSPORT_OPTIONS = {'max_connections': int(os.getenv('CELERY_REDIS_MAX_CONNECTIONS', '4'))}
+CELERY_BROKER_TRANSPORT_OPTIONS = {'max_connections': int(os.getenv('CELERY_REDIS_MAX_CONNECTIONS', '4')),
+                                   # so queuing a task from a request can't hang it on a dead broker
+                                   'socket_timeout': float(os.getenv('CELERY_SOCKET_TIMEOUT', '15')), **_redis_liveness}
 CELERY_WORKER_CONCURRENCY = int(os.getenv('CELERY_WORKER_CONCURRENCY', '2'))  # a --concurrency flag overrides this
 CELERY_CACHE_BACKEND = 'django-cache'
 
