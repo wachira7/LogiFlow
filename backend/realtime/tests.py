@@ -1,6 +1,9 @@
+import asyncio
+from unittest.mock import patch
+
 from asgiref.sync import sync_to_async
 from channels.testing import WebsocketCommunicator
-from django.test import TransactionTestCase, override_settings
+from django.test import SimpleTestCase, TestCase, TransactionTestCase, override_settings
 from rest_framework_simplejwt.tokens import AccessToken
 
 from logistics_project.asgi import application
@@ -84,3 +87,86 @@ class RealtimeTests(TransactionTestCase):
     def test_publish_never_raises_without_a_layer(self):
         with override_settings(CHANNEL_LAYERS={}):
             publish(self.company.id, 'x', {'a': 1})  # no exception
+
+
+class FakeLayer:
+    def __init__(self):
+        self.sent = []
+
+    async def group_send(self, group, message):
+        self.sent.append((group, message['event']))
+
+
+class PublishDoesNotDeadlockTests(SimpleTestCase):
+    """The server froze for 15 days: a killed request's thread waited on the event loop while the loop waited on it."""
+
+    async def test_request_thread_never_waits_for_the_event_loop(self):
+        import threading
+
+        from realtime import broadcast
+
+        layer, loop_blocked, returned = FakeLayer(), threading.Event(), threading.Event()
+
+        def request_thread():  # a request thread that publishes after its request was killed
+            loop_blocked.wait(timeout=5)
+            broadcast._send('company.1', 'shipment.event', {'id': 1})
+            returned.set()
+
+        with patch('channels.layers.get_channel_layer', return_value=layer):
+            work = asyncio.ensure_future(sync_to_async(request_thread, thread_sensitive=False)())
+            await asyncio.sleep(0.05)
+            # Block the loop until the thread is done, like Django's cleanup does (executor.shutdown() on the loop)
+            loop_blocked.set()
+            finished = returned.wait(timeout=2)
+            await work
+            await asyncio.sleep(0.05)  # the queued send runs once the loop is free
+        self.assertTrue(finished, 'publish waited for the blocked event loop: this is the deadlock')
+        self.assertEqual(layer.sent, [('company.1', 'shipment.event')])
+
+    async def test_queued_sends_go_out_one_at_a_time_in_order(self):
+        from realtime import broadcast
+
+        class SlowLayer(FakeLayer):
+            busy = peak = 0
+
+            async def group_send(self, group, message):
+                SlowLayer.busy += 1
+                SlowLayer.peak = max(SlowLayer.peak, SlowLayer.busy)
+                await asyncio.sleep(0.001)
+                SlowLayer.busy -= 1
+                await super().group_send(group, message)
+
+        layer = SlowLayer()
+
+        def request_thread():
+            for i in range(50):
+                broadcast._send('company.1', f'e{i}', {})
+
+        with patch('channels.layers.get_channel_layer', return_value=layer):
+            await sync_to_async(request_thread, thread_sensitive=False)()
+            for _ in range(100):
+                if len(layer.sent) == 50:
+                    break
+                await asyncio.sleep(0.01)
+        self.assertEqual([e for _, e in layer.sent], [f'e{i}' for i in range(50)])  # none dropped, in order
+        self.assertEqual(SlowLayer.peak, 1)  # never more than one connection's worth at a time
+
+    def test_outside_the_server_it_still_sends_directly(self):
+        from realtime import broadcast
+
+        layer = FakeLayer()
+        with patch('channels.layers.get_channel_layer', return_value=layer):
+            broadcast._send('company.1', 'x', {})  # Celery, shell, management commands: no server loop
+        self.assertEqual(layer.sent, [('company.1', 'x')])
+
+
+class MutedPublishTests(TestCase):
+    def test_muted_publishes_nothing(self):
+        from realtime import broadcast
+
+        with patch.object(broadcast, '_send') as send, self.captureOnCommitCallbacks(execute=True) as callbacks:
+            with broadcast.muted():
+                broadcast.publish(1, 'x', {})
+            broadcast.publish(1, 'y', {})
+        self.assertEqual([c.args[1] for c in send.call_args_list], ['y'])
+        self.assertEqual(len(callbacks), 1)
